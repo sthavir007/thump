@@ -853,12 +853,12 @@ struct Panel: View {
     }
 
     var body: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 12) {
             header
             modes
             bassCard.opacity(store.power ? 1 : 0.45)
             VStack(spacing: 4) {
-                CurveView(store: store, viz: viz).frame(height: 120)
+                CurveView(store: store, viz: viz).frame(height: 100)
                 GeometryReader { g in
                     ForEach(0..<10, id: \.self) { i in
                         Text(eqLabels[i]).font(.system(size: 8.5)).foregroundStyle(.tertiary).fixedSize()
@@ -940,13 +940,11 @@ struct Panel: View {
                         .font(.system(size: 10)).monospacedDigit().foregroundStyle(.secondary)
                 }
                 HStack(spacing: 34) {
-                    Knob(value: bind(\.bass), label: "Boost", detail: "real low end")
-                    Knob(value: bind(\.phantom), label: "Phantom", detail: "harmonic bass")
+                    Knob(value: bind(\.bass), label: "Boost", detail: "real low end", size: 78)
+                        .help("Lifts the real low end. Backs off on loud bass so the speakers never distort.")
+                    Knob(value: bind(\.phantom), label: "Phantom", detail: "harmonic bass", size: 78)
+                        .help("Adds harmonics so your ear hears bass notes the speakers physically can't play.")
                 }
-                Text(pr == .laptop
-                     ? "Phantom adds harmonics so your ear hears bass notes these speakers physically can't play. Boost backs off on loud bass so it never distorts."
-                     : "Boost lifts the real low end and backs off on loud bass so it never distorts. Phantom adds growl from harmonics.")
-                    .font(.system(size: 10)).foregroundStyle(.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             }
             .padding(14)
         }
@@ -984,7 +982,7 @@ struct Panel: View {
     }
 }
 
-// MARK: - Hotkeys (⌃⌥0 power, ⌃⌥1–6 modes)
+// MARK: - Hotkeys (⌃⌥T open, ⌃⌥0 power, ⌃⌥1–6 modes)
 
 nonisolated(unsafe) var hotkeyAction: ((UInt32) -> Void)?
 
@@ -997,7 +995,7 @@ func registerHotkeys() {
         hotkeyAction?(hk.id)
         return noErr
     }, 1, &spec, nil, nil)
-    let keys = [kVK_ANSI_0, kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5, kVK_ANSI_6]
+    let keys = [kVK_ANSI_0, kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_T]
     for (i, k) in keys.enumerated() {
         var ref: EventHotKeyRef?
         RegisterEventHotKey(UInt32(k), UInt32(controlKey | optionKey), EventHotKeyID(signature: OSType(0x5448_554D), id: UInt32(i)),
@@ -1007,31 +1005,79 @@ func registerHotkeys() {
 
 // MARK: - App
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+/// Borderless dark panel that drops down under the menu bar icon (and always stays on screen).
+final class DropPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override func cancelOperation(_ sender: Any?) { orderOut(nil); onClose?() }
+    var onClose: (() -> Void)?
+}
+
+/// Menu bar logo: a little screen with the bass bump of an EQ curve in it.
+func thumpLogo(on: Bool) -> NSImage {
+    let img = NSImage(size: NSSize(width: 20, height: 16), flipped: false) { _ in
+        let frame = NSBezierPath(roundedRect: NSRect(x: 1.25, y: 1.25, width: 17.5, height: 13.5), xRadius: 4, yRadius: 4)
+        frame.lineWidth = 1.5
+        NSColor.black.setStroke(); frame.stroke()
+        // filled hump on the left (the bass), flat line to the right
+        let hump = NSBezierPath()
+        hump.move(to: NSPoint(x: 3.5, y: 3.5))
+        hump.curve(to: NSPoint(x: 7.5, y: 11.5), controlPoint1: NSPoint(x: 4.5, y: 7.5), controlPoint2: NSPoint(x: 5.5, y: 11.5))
+        hump.curve(to: NSPoint(x: 12, y: 6), controlPoint1: NSPoint(x: 9.8, y: 11.5), controlPoint2: NSPoint(x: 10, y: 6))
+        hump.line(to: NSPoint(x: 16.5, y: 6))
+        hump.line(to: NSPoint(x: 16.5, y: 3.5))
+        hump.close()
+        NSColor.black.setFill()
+        if on { hump.fill() } else { hump.lineWidth = 1.2; hump.stroke() }
+        return true
+    }
+    img.isTemplate = true
+    img.accessibilityDescription = "Thump"
+    return img
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
     var item: NSStatusItem!
-    var popover = NSPopover()
+    var panel: DropPanel!
     var store: Store!
     var viz: Viz!
     var hud: NSPanel?
     var hudWork: DispatchWorkItem?
+    var clickMonitor: Any?
 
     func applicationDidFinishLaunching(_ n: Notification) {
         store = Store()
         viz = Viz(proc: store.engine.proc)
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.autosaveName = "Thump"
         item.button?.target = self
         item.button?.action = #selector(toggle)
-        popover.behavior = .transient
-        popover.animates = true
-        popover.delegate = self
-        popover.contentViewController = NSHostingController(rootView: Panel(store: store, viz: viz))
-        popover.appearance = NSAppearance(named: .darkAqua)
+
+        panel = DropPanel(contentRect: NSRect(x: 0, y: 0, width: 380, height: 500),
+                          styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.level = .statusBar
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        panel.appearance = NSAppearance(named: .darkAqua)
+        panel.isReleasedWhenClosed = false
+        panel.onClose = { [weak self] in self?.closed() }
+        let host = NSHostingView(rootView: Panel(store: store, viz: viz)
+            .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Color(white: 0.085)))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(.white.opacity(0.1)))
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous)))
+        panel.contentView = host
+        NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: panel, queue: .main) { [weak self] _ in
+            self?.close()
+        }
+
         store.onChange = { [weak self] in self?.updateIcon() }
         updateIcon()
 
         hotkeyAction = { [weak self] id in
             DispatchQueue.main.async {
                 guard let self else { return }
+                if id == 7 { self.toggle(); return }
                 if id == 0 { self.store.power.toggle() }
                 else if Int(id) <= Mode.allCases.count {
                     self.store.mode = Mode.allCases[Int(id) - 1]
@@ -1056,26 +1102,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func applicationWillTerminate(_ n: Notification) { store.engine.stop() }
 
     func updateIcon() {
-        let name = store.power ? store.mode.symbol : "speaker.slash"
-        let img = NSImage(systemSymbolName: name, accessibilityDescription: "Thump")?
-            .withSymbolConfiguration(.init(pointSize: 13, weight: .semibold))
-        img?.isTemplate = true
-        item.button?.image = img
+        item.button?.image = thumpLogo(on: store.power)
+    }
+
+    /// Where to drop the panel: under the icon, unless the icon is hidden behind the notch
+    /// (too many menu bar items) — then under the right side of the menu bar.
+    func anchor(for size: NSSize) -> NSPoint {
+        let screen = item.button?.window?.screen ?? NSScreen.main ?? NSScreen.screens[0]
+        let vis = screen.visibleFrame
+        var x = vis.maxX - size.width - 10
+        if let bw = item.button?.window, bw.isVisible {
+            let f = bw.frame
+            var hidden = !screen.frame.intersects(f)
+            if let l = screen.auxiliaryTopLeftArea, let r = screen.auxiliaryTopRightArea, f.midX > l.maxX, f.midX < r.minX {
+                hidden = true
+            }
+            if !hidden { x = f.midX - size.width / 2 }
+        }
+        x = max(vis.minX + 8, min(x, vis.maxX - size.width - 8))
+        return NSPoint(x: x, y: vis.maxY - size.height - 6)
     }
 
     @objc func toggle() {
-        if popover.isShown { popover.performClose(nil); return }
-        guard let b = item.button else { return }
-        popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
-        popover.contentViewController?.view.window?.makeKey()
+        if panel.isVisible { close(); return }
+        guard let host = panel.contentView else { return }
+        let screen = item.button?.window?.screen ?? NSScreen.main
+        var size = host.fittingSize
+        size.height = min(size.height, (screen?.visibleFrame.height ?? 900) - 16)
+        panel.setFrame(NSRect(origin: anchor(for: size), size: size), display: true)
+        panel.alphaValue = 0
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+        NSAnimationContext.runAnimationGroup { $0.duration = 0.14; panel.animator().alphaValue = 1 }
+        item.button?.highlight(true)
+        viz.run(true)
+        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            self?.close()
+        }
     }
 
-    func popoverWillShow(_ n: Notification) { viz.run(true) }
-    func popoverDidClose(_ n: Notification) { viz.run(false) }
+    func close() {
+        guard panel.isVisible else { return }
+        panel.orderOut(nil)
+        closed()
+    }
+
+    func closed() {
+        item.button?.highlight(false)
+        viz.run(false)
+        if let m = clickMonitor { NSEvent.removeMonitor(m); clickMonitor = nil }
+    }
 
     /// Small pill under the menu bar when switching with a hotkey.
     func showHUD() {
-        guard !popover.isShown else { return }
+        guard !panel.isVisible else { return }
         let text = store.power ? store.mode.title : "Thump off"
         let symbol = store.power ? store.mode.symbol : "speaker.slash"
         let view = NSHostingView(rootView:

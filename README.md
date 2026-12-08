@@ -12,7 +12,7 @@ A system-wide EQ and bass booster for macOS that lives in the menu bar. Everythi
 - **Loudness:** adds bass and treble as the volume goes down, because your ears lose those first.
 - **Hold to compare:** hear the original while you hold it.
 - **Speaker profiles:** the bass engine tunes itself to laptop speakers, headphones or external speakers (auto-detected; can be overridden).
-- **Hotkeys:** ⌃⌥1–6 switch modes, ⌃⌥0 turns Thump on or off. A small HUD confirms.
+- **Hotkeys:** ⌃⌥T opens the panel (handy when the icon is hidden behind the notch), ⌃⌥1–6 switch modes, ⌃⌥0 turns Thump on or off. A small HUD confirms.
 - A brickwall limiter at −0.5 dBFS sits at the end, so boosting never clips.
 
 ## How it works
