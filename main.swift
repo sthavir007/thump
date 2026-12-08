@@ -212,6 +212,10 @@ final class Processor: @unchecked Sendable {
     private var useComp = false, compThr = 0.0, compRatio = 1.0, makeup = 0.0, compEnv = -90.0, compAtk = 0.0, compRel = 0.0
     private var limGain = 1.0, limRel = 0.0
     private var pre = 1.0, preTarget = 1.0
+    private var silentBuffers = 0, silentFrames = 0
+    /// called once (on the main queue) after a few seconds of silence, so the engine can stop the audio hardware
+    var onIdle: (() -> Void)?
+    func resetSilence() { silentBuffers = 0; silentFrames = 0 }
 
     init() {
         ring = .allocate(capacity: ringSize); ring.initialize(repeating: 0, count: ringSize)
@@ -289,6 +293,24 @@ final class Processor: @unchecked Sendable {
         var inSum = 0.0
         for i in 0..<n { inSum += bufL[i] * bufL[i] }
         inRMS = Float(sqrt(inSum / Double(n)))
+
+        // nothing playing: the tap hands us exact zeros, so skip the DSP and just write silence
+        if inSum == 0 {
+            silentBuffers += 1
+            let before = silentFrames
+            silentFrames += n
+            let idleAfter = Int(fs * 4)
+            if before < idleAfter && silentFrames >= idleAfter, let cb = onIdle { DispatchQueue.main.async(execute: cb) }
+        } else {
+            silentBuffers = 0; silentFrames = 0
+        }
+        if silentBuffers > 50 {   // ~50 ms of tail first, so filters ring out naturally
+            for b in 0..<outs.count {
+                if let d = outs[b].mData { memset(d, 0, Int(outs[b].mDataByteSize)) }
+            }
+            outRMS = 0; bassMeter = 0; lowEnv = 0
+            return
+        }
 
         process(n)
 
@@ -459,6 +481,26 @@ final class Engine {
     let proc = Processor()
     private var tap = AudioObjectID(0), agg = AudioObjectID(0)
     private var ioID: AudioDeviceIOProcID?
+    private var paused = false
+    private var watchedDevice = AudioObjectID(0)
+    /// While paused, any app starting to play wakes the real output device: resume then.
+    private lazy var runningListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.resumeIfNeeded() }
+
+    /// Nothing has played for a few seconds: stop the audio hardware so the Mac can idle and sleep.
+    /// The tap only mutes while it's being read, so the next sound wakes the device and we resume.
+    func pause() {
+        guard let ioID, agg != 0, !paused else { return }
+        AudioDeviceStop(agg, ioID)
+        paused = true
+    }
+
+    func resumeIfNeeded() {
+        guard paused, let ioID, agg != 0 else { return }
+        let running = getProp(output, addr(kAudioDevicePropertyDeviceIsRunningSomewhere), UInt32(0)) ?? 0
+        guard running != 0 else { return }
+        proc.resetSilence()
+        paused = AudioDeviceStart(agg, ioID) != noErr
+    }
     private(set) var output = AudioObjectID(0)
     var running: Bool { ioID != nil }
 
@@ -506,11 +548,22 @@ final class Engine {
         guard err == noErr, ioID != nil else { stop(); return "Couldn't start audio (\(err))" }
         err = AudioDeviceStart(agg, ioID)
         guard err == noErr else { stop(); return "Couldn't start audio (\(err))" }
+        paused = false
+        proc.onIdle = { [weak self] in self?.pause() }
+        var ra = addr(kAudioDevicePropertyDeviceIsRunningSomewhere)
+        watchedDevice = output
+        AudioObjectAddPropertyListenerBlock(output, &ra, .main, runningListener)
         NSLog("Thump: running at \(fs) Hz on \(getString(output, kAudioObjectPropertyName) ?? "?") (self=\(me))")
         return nil
     }
 
     func stop() {
+        if watchedDevice != 0 {
+            var ra = addr(kAudioDevicePropertyDeviceIsRunningSomewhere)
+            AudioObjectRemovePropertyListenerBlock(watchedDevice, &ra, .main, runningListener)
+            watchedDevice = 0
+        }
+        paused = false
         if let ioID, agg != 0 { AudioDeviceStop(agg, ioID); AudioDeviceDestroyIOProcID(agg, ioID) }
         ioID = nil
         if agg != 0 { AudioHardwareDestroyAggregateDevice(agg); agg = 0 }
